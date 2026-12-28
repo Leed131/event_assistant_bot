@@ -1,4 +1,5 @@
 from app.cfu_source import CFUSource, parse_cfu_datetimes
+from app.local_time import hour_is_known
 from app.source_overrides import parser_for_source
 
 
@@ -13,8 +14,9 @@ def test_cfu_numeric_date_range():
     )
     assert start is not None
     assert end is not None
-    assert (start.year, start.month, start.day, start.hour, start.minute) == (2026, 8, 25, 12, 0)
-    assert (end.year, end.month, end.day, end.hour, end.minute) == (2026, 9, 22, 12, 0)
+    assert (start.year, start.month, start.day) == (2026, 8, 25)
+    assert (end.year, end.month, end.day) == (2026, 9, 22)
+    assert not hour_is_known(start) and not hour_is_known(end)
 
 
 def test_cfu_word_date_with_time():

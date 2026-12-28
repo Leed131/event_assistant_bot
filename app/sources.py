@@ -11,6 +11,8 @@ import httpx
 from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 
+from app.local_time import NO_HOUR, day_only, local, read_end, read_start
+
 USER_AGENT = "EventAssistantBot/0.4"
 
 MONTHS_DA = {
@@ -28,13 +30,22 @@ MONTHS_DA = {
     "dec": 12, "december": 12,
 }
 
+# A period starts on its first day: "12.–14. januar", "12-14. januar", "12 - 14 januar", "12. til den 14. januar".
+# "Lokale 5 - 12. januar" is a room and a date: only one of the two numbers has a dot.
 DATE_RE = re.compile(
-    r"\b(?:den\s+|d\.?\s*)?(?P<day>\d{1,2})\.?(?:\s*og\s*\d{1,2}\.)?\s+"
+    r"\b(?:den\s+|d\.?\s*)?(?P<day>\d{1,2})\.?"
+    r"(?P<period>(?<=\.)\s*[-–—]\s*\d{1,2}\.?|[-–—]\d{1,2}\.?|\s+[-–—]\s+\d{1,2}(?!\.)"
+    r"|\s*(?:og|til)\s+(?:(?:den|d\.)\s+)?\d{1,2}\.?)?\s+"
     r"(?P<month>jan(?:uar)?|feb(?:ruar)?|mar(?:ts)?|apr(?:il)?|maj|jun(?:i)?|jul(?:i)?|aug(?:ust)?|sep(?:tember)?|okt(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
     r"(?:\s+(?P<year>20\d{2}))?\b",
     re.IGNORECASE,
 )
-TIME_RE = re.compile(r"\b(?:At|Kl\.?|at)\s*(?P<hour>\d{1,2})[:.]?(?P<minute>\d{2})?\b", re.IGNORECASE)
+# "kl. 17", "klokken 17.30", "At 19:00". Danish "at 50 procent" and English "at 3 places" are no hours.
+TIME_RE = re.compile(
+    r"\b(?:kl(?:okken|\.)?\s*(?P<hour>[01]?\d|2[0-3])(?:[:.]?(?P<minute>[0-5]\d))?"
+    r"|at\s+(?P<at_hour>[01]?\d|2[0-3])[:.](?P<at_minute>[0-5]\d))(?!\d)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -53,10 +64,13 @@ class EventCandidate:
     price_text: str | None = None
     is_free: bool | None = None
     external_id: str | None = None
+    # What an event is recognised by when its page has no id. It stays what it was when we learn
+    # to read the time or the place better: otherwise every stored event would arrive again as new.
+    key: str | None = None
 
     @property
     def dedup_key(self) -> str:
-        raw = self.external_id or f"{self.title}|{self.start_datetime.isoformat()}|{self.venue_name or ''}"
+        raw = self.external_id or self.key or f"{self.title}|{self.start_datetime.isoformat()}|{self.venue_name or ''}"
         return hashlib.sha256(raw.casefold().encode()).hexdigest()
 
 
@@ -68,7 +82,9 @@ class BaseEventSource:
 
 
 def _parse_danish_date(text: str, now: datetime | None = None) -> datetime | None:
+    """The day of an event in a Danish text. The hour is not known yet, see `_time_from_text`."""
     now = now or datetime.now(timezone.utc)
+    today = local(now).date()
     matches = list(DATE_RE.finditer(text))
     if not matches:
         return None
@@ -76,30 +92,62 @@ def _parse_danish_date(text: str, now: datetime | None = None) -> datetime | Non
     candidates: list[datetime] = []
     for match in matches:
         day = int(match.group("day"))
+        last = int(re.findall(r"\d+", match.group("period"))[0]) if match.group("period") else day
+        if day > last:
+            day = last  # "kl. 17.30–3. marts" is no period
         month_name = match.group("month").lower().rstrip(".")
         month = MONTHS_DA.get(month_name)
         if not month:
             continue
         year_text = match.group("year")
-        years = [int(year_text)] if year_text else [now.year, now.year + 1]
+        years = [int(year_text)] if year_text else [today.year, today.year + 1]
         for year in years:
             try:
-                candidate = datetime(year, month, day, 12, 0, tzinfo=timezone.utc)
+                candidate = day_only(datetime(year, month, day))
             except ValueError:
                 continue
-            if year_text or candidate >= now:
+            if year_text or candidate.date() >= today:
                 candidates.append(candidate)
                 break
 
-    future = [value for value in candidates if value >= now]
+    future = [value for value in candidates if value.date() >= today]
     return min(future) if future else (max(candidates) if candidates else None)
 
 
 def _time_from_text(text: str) -> tuple[int, int]:
     match = TIME_RE.search(text)
     if not match:
-        return 12, 0
-    return int(match.group("hour")), int(match.group("minute") or 0)
+        return NO_HOUR
+    return int(match.group("hour") or match.group("at_hour")), int(match.group("minute") or match.group("at_minute") or 0)
+
+
+def _place(node: dict) -> tuple[str, str | None, str | None]:
+    """City, venue and address of a Schema.org event.
+
+    An event that people can also attend from home has "online" in its place, and only there:
+    the word in a description may be about the tickets.
+    """
+    written = node.get("location") or []
+    places = [
+        {"name": place.strip()} if isinstance(place, str) else place
+        for place in (written if isinstance(written, list) else [written])
+        if isinstance(place, (dict, str))
+    ]
+    virtual = [place for place in places if place.get("@type") == "VirtualLocation"]
+    real = next((place for place in places if place not in virtual), {})
+    mode = str(node.get("eventAttendanceMode") or "").casefold()
+    online = bool(virtual) or "online" in mode or "mixed" in mode
+
+    address = real.get("address")
+    venue = real.get("name") or None
+    if online and not address and not venue:
+        return "Online", next((place["name"] for place in virtual if place.get("name")), "Online"), None
+    if isinstance(address, dict):
+        city = address.get("addressLocality") or "Copenhagen"
+        address = ", ".join(str(v) for v in [address.get("streetAddress"), address.get("postalCode"), city] if v)
+    else:
+        city, address = "Copenhagen", str(address) if address else None
+    return city, f"{venue or city} / online" if online else venue, address
 
 
 class GenericJsonLdSource(BaseEventSource):
@@ -130,17 +178,13 @@ class GenericJsonLdSource(BaseEventSource):
                 kinds = [kinds] if isinstance(kinds, str) else kinds
                 if "Event" not in kinds or not node.get("name") or not node.get("startDate"):
                     continue
+                try:
+                    start = read_start(node["startDate"])
+                    end = read_end(node["endDate"]) if node.get("endDate") else None
+                except (TypeError, ValueError):
+                    continue  # one event with a strange date does not take the others with it
                 location = node.get("location") or {}
-                address = location.get("address") if isinstance(location, dict) else None
-                if isinstance(address, dict):
-                    city = address.get("addressLocality") or "Copenhagen"
-                    address_text = ", ".join(
-                        str(v)
-                        for v in [address.get("streetAddress"), address.get("postalCode"), city]
-                        if v
-                    )
-                else:
-                    city, address_text = "Copenhagen", str(address) if address else None
+                city, venue, address_text = _place(node)
                 offers = node.get("offers") or {}
                 offer = offers[0] if isinstance(offers, list) and offers else offers if isinstance(offers, dict) else {}
                 event_url = node.get("url") or offer.get("url") or url
@@ -148,9 +192,9 @@ class GenericJsonLdSource(BaseEventSource):
                     EventCandidate(
                         title=node["name"],
                         description=node.get("description"),
-                        start_datetime=date_parser.isoparse(node["startDate"]),
-                        end_datetime=date_parser.isoparse(node["endDate"]) if node.get("endDate") else None,
-                        venue_name=location.get("name") if isinstance(location, dict) else None,
+                        start_datetime=start,
+                        end_datetime=end,
+                        venue_name=venue,
                         address=address_text,
                         city=city,
                         registration_url=urljoin(url, event_url),
@@ -160,6 +204,8 @@ class GenericJsonLdSource(BaseEventSource):
                         price_text=str(offer.get("price")) if offer.get("price") is not None else None,
                         is_free=str(offer.get("price", "")).strip() in {"0", "0.0"},
                         external_id=str(node.get("@id")) if node.get("@id") else None,
+                        key=f"{node['name']}|{date_parser.isoparse(str(node['startDate']).strip()).isoformat()}|"
+                        f"{(location.get('name') if isinstance(location, dict) else None) or ''}",
                     )
                 )
         return found
@@ -220,11 +266,9 @@ class DACSource(BaseEventSource):
                 if "Event" not in kinds or not node.get("startDate"):
                     continue
                 try:
-                    start = date_parser.isoparse(node["startDate"])
+                    start = read_start(node["startDate"])
                 except (TypeError, ValueError):
                     continue
-                if start.tzinfo is None:
-                    start = start.replace(tzinfo=timezone.utc)
                 if start < now:
                     continue
                 location = node.get("location") if isinstance(node.get("location"), dict) else {}
@@ -240,7 +284,7 @@ class DACSource(BaseEventSource):
                     title=node.get("name") or title,
                     description=node.get("description"),
                     start_datetime=start,
-                    end_datetime=date_parser.isoparse(node["endDate"]) if node.get("endDate") else None,
+                    end_datetime=read_end(node["endDate"]) if node.get("endDate") else None,
                     city="Copenhagen",
                     venue_name=location.get("name") if isinstance(location, dict) else "Danish Architecture Center (DAC)",
                     address=address_text or "Bryghuspladsen 10, 1473 Copenhagen K",
@@ -271,99 +315,94 @@ class DACSource(BaseEventSource):
             external_id=detail_url,
         )
 
+    def _event_from_card(self, anchor, page_url: str, now: datetime) -> EventCandidate | None:
+        """One card of a DAC list: the link carries the day, the card says "AfterDAC Thu, Feb 4 At 19:00" and has a heading."""
+        href = urljoin(page_url, anchor["href"]).split("#", 1)[0]
+        text = anchor.get_text(" ", strip=True)
+        if not text:
+            return None
+        heading = anchor.find(["h2", "h3", "h4", "h5"])
+        if heading:
+            title = heading.get_text(" ", strip=True)
+            # What stands above the heading is the kind of event ("Tours"). What stands below is a description,
+            # and a talk may mention a tour there.
+            head = text[: text.find(title) + len(title)] if title in text else title
+        else:
+            head = text
+            title = re.sub(
+                r"^(AfterDAC|MorgenDAC|Knowledge Sharing and Networking|Event|Exhibitions?)\s+",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            )
+            title = re.sub(r"^(?:At|Kl\.?)\s*\d{1,2}[:.]?\d{0,2}\s+", "", title, flags=re.IGNORECASE)
+        if self._is_guided_tour(head, href) or "sold out" in head.casefold():
+            return None
+
+        date_value = (parse_qs(urlparse(href).query).get("date") or [""])[0]
+        try:
+            day = day_only(datetime.strptime(date_value, "%Y-%m-%d"))
+        except ValueError:
+            day = _parse_danish_date(text, now=now)
+        if day is None:
+            return None
+        hour, minute = _time_from_text(text)
+        start = day.replace(hour=hour, minute=minute)
+        if start < now:
+            return None
+
+        kind = next((name for name in ("MorgenDAC", "AfterDAC") if name.casefold() in head.casefold()), None)
+        about = anchor.find("p")
+        about = about.get_text(" ", strip=True) if about else None
+        return EventCandidate(
+            title=title[:300].strip() or "DAC event",
+            description=(". ".join(part for part in (kind, about) if part) or text)[:700],
+            start_datetime=start,
+            city="Copenhagen",
+            venue_name="Danish Architecture Center (DAC)",
+            address="Bryghuspladsen 10, 1473 Copenhagen K",
+            registration_url=href,
+            source_url=href,
+            source_name=self.name,
+            external_id=href,
+        )
+
     async def fetch(self, url: str) -> list[EventCandidate]:
         now = datetime.now(timezone.utc)
         found: list[EventCandidate] = []
         seen: set[str] = set()
+        undated: list[str] = []
 
         async with httpx.AsyncClient(
             follow_redirects=True,
             timeout=30,
             headers={"User-Agent": USER_AGENT},
         ) as client:
-            response = await client.get(self.calendar_url)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, "html.parser")
-
-            for anchor in soup.find_all("a", href=True):
-                href = urljoin(self.calendar_url, anchor["href"])
-                parsed = urlparse(href)
-                if not parsed.netloc.endswith("dac.dk") or "/events/" not in parsed.path:
-                    continue
-
-                text = anchor.get_text(" ", strip=True)
-                if not text or self._is_guided_tour(text, href):
-                    continue
-
-                query = parse_qs(parsed.query)
-                date_value = (query.get("date") or [None])[0]
-                start_date: datetime | None = None
-                if date_value:
-                    try:
-                        start_date = datetime.strptime(date_value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                    except ValueError:
-                        start_date = None
-                if start_date is None:
-                    start_date = _parse_danish_date(text, now=now)
-                if start_date is None:
-                    continue
-
-                hour, minute = _time_from_text(text)
-                start = start_date.replace(hour=hour, minute=minute)
-                if start < now:
-                    continue
-
-                clean_url = href.split("#", 1)[0]
-                if clean_url in seen:
-                    continue
-                seen.add(clean_url)
-
-                title = re.sub(
-                    r"^(AfterDAC|MorgenDAC|Knowledge Sharing and Networking|Event|Exhibitions?)\s+",
-                    "",
-                    text,
-                    flags=re.IGNORECASE,
-                )
-                title = re.sub(r"^(?:At|Kl\.?)\s*\d{1,2}[:.]?\d{0,2}\s+", "", title, flags=re.IGNORECASE)
-                title = title[:300].strip()
-
-                found.append(
-                    EventCandidate(
-                        title=title or "DAC event",
-                        description=text[:700],
-                        start_datetime=start,
-                        city="Copenhagen",
-                        venue_name="Danish Architecture Center (DAC)",
-                        address="Bryghuspladsen 10, 1473 Copenhagen K",
-                        registration_url=clean_url,
-                        source_url=clean_url,
-                        source_name=self.name,
-                        external_id=clean_url,
-                    )
-                )
-
-            # MorgenDAC and AfterDAC have dedicated pages. Read them too so talks
-            # are not missed when they are not yet prominent in the general calendar.
-            focus_links: list[str] = []
-            for focus_url in self.focus_pages:
+            # The calendar shows about one week. Talks are announced much earlier on the pages
+            # of MorgenDAC and AfterDAC, with the same cards.
+            for page_url in (self.calendar_url, *self.focus_pages):
                 try:
-                    focus_response = await client.get(focus_url)
-                    focus_response.raise_for_status()
+                    response = await client.get(page_url)
+                    response.raise_for_status()
                 except httpx.HTTPError:
+                    if page_url == self.calendar_url:
+                        raise
                     continue
-                focus_soup = BeautifulSoup(focus_response.text, "html.parser")
-                for anchor in focus_soup.find_all("a", href=True):
-                    detail_url = urljoin(focus_url, anchor["href"]).split("#", 1)[0]
-                    parsed = urlparse(detail_url)
-                    if not parsed.netloc.endswith("dac.dk") or "/events/" not in parsed.path:
+                for anchor in BeautifulSoup(response.text, "html.parser").find_all("a", href=True):
+                    href = urljoin(page_url, anchor["href"]).split("#", 1)[0]
+                    parsed = urlparse(href)
+                    if not parsed.netloc.endswith("dac.dk") or "/events/" not in parsed.path or href in seen:
                         continue
-                    if self._is_guided_tour(anchor.get_text(" ", strip=True), detail_url):
-                        continue
-                    if detail_url not in focus_links and detail_url not in seen:
-                        focus_links.append(detail_url)
+                    event = self._event_from_card(anchor, page_url, now)
+                    if event is not None:
+                        seen.add(href)
+                        found.append(event)
+                    elif "date=" not in parsed.query and page_url != self.calendar_url and href not in undated:
+                        undated.append(href)
 
+            # A link without a day: the page of the event may name it.
             details = await asyncio.gather(
-                *(self._event_from_detail(client, link, now) for link in focus_links[:40])
+                *(self._event_from_detail(client, link, now) for link in undated[:40] if not self._is_guided_tour("", link))
             )
             for event in details:
                 if event is None or event.source_url in seen:

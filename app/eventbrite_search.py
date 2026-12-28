@@ -2,10 +2,9 @@ import logging
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-from dateutil import parser as date_parser
-
 from app.brave_discovery import discover_event_payload
 from app.config import settings
+from app.local_time import read_end, read_start
 from app.sources import EventCandidate
 
 logger = logging.getLogger(__name__)
@@ -93,11 +92,9 @@ date, time, venue, price, format or URL. Return ONLY valid JSON:
             continue
 
         try:
-            start = date_parser.isoparse(str(item.get("start_datetime") or ""))
+            start = read_start(item.get("start_datetime"), hour_confirmed=item.get("time_confirmed") is not False)
         except (TypeError, ValueError):
             continue
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
         if start <= now:
             continue
 
@@ -106,6 +103,8 @@ date, time, venue, price, format or URL. Return ONLY valid JSON:
         venue = str(item.get("venue_name") or "").strip() or None
         if event_format == "online" and not venue:
             venue = "Online · Eventbrite"
+        elif event_format == "hybrid":
+            venue = f"{venue or city} / online"
         elif not venue:
             venue = "Eventbrite"
 
@@ -117,9 +116,7 @@ date, time, venue, price, format or URL. Return ONLY valid JSON:
         end = None
         if item.get("end_datetime"):
             try:
-                end = date_parser.isoparse(str(item["end_datetime"]))
-                if end.tzinfo is None:
-                    end = end.replace(tzinfo=timezone.utc)
+                end = read_end(item["end_datetime"])
             except (TypeError, ValueError):
                 end = None
 

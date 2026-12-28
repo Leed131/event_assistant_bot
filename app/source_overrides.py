@@ -1,7 +1,6 @@
 import re
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
-from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup, Tag
@@ -9,6 +8,7 @@ from bs4 import BeautifulSoup, Tag
 from app.bloxhub_source import BloxhubSource
 from app.cfu_source import CFUSource
 from app.dtu_source import DTUSource
+from app.local_time import COPENHAGEN_TZ, day_only, with_zone
 from app.sources import (
     DATE_RE,
     MONTHS_DA,
@@ -47,7 +47,6 @@ ACADEMY_TYPE_WORDS = {
     "talk",
 }
 ACADEMY_HOSTS = ("kglakademi.dk", "royaldanishacademy.com")
-COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
 
 
 class DagensByggeriAccurateSource(BaseEventSource):
@@ -70,14 +69,14 @@ class DagensByggeriAccurateSource(BaseEventSource):
         if meta and meta.get("content"):
             try:
                 value = datetime.fromisoformat(meta["content"].replace("Z", "+00:00"))
-                return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+                return with_zone(value)
             except ValueError:
                 pass
 
         for time_tag in page.find_all("time", attrs={"datetime": True}):
             try:
                 value = datetime.fromisoformat(time_tag["datetime"].replace("Z", "+00:00"))
-                return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+                return with_zone(value)
             except ValueError:
                 continue
 
@@ -88,14 +87,7 @@ class DagensByggeriAccurateSource(BaseEventSource):
             if not month:
                 continue
             try:
-                return datetime(
-                    int(match.group("year")),
-                    month,
-                    int(match.group("day")),
-                    0,
-                    0,
-                    tzinfo=timezone.utc,
-                )
+                return with_zone(datetime(int(match.group("year")), month, int(match.group("day"))))
             except ValueError:
                 continue
         return None
@@ -114,22 +106,8 @@ class DagensByggeriAccurateSource(BaseEventSource):
                 continue
             year = int(match.group("year")) if match.group("year") else published.year
             try:
-                start = datetime(
-                    year,
-                    month,
-                    int(match.group("start_day")),
-                    12,
-                    0,
-                    tzinfo=timezone.utc,
-                )
-                end = datetime(
-                    year,
-                    month,
-                    int(match.group("end_day")),
-                    12,
-                    0,
-                    tzinfo=timezone.utc,
-                )
+                start = day_only(datetime(year, month, int(match.group("start_day"))))
+                end = day_only(datetime(year, month, int(match.group("end_day"))))
             except ValueError:
                 continue
             if start.date() <= publication_day:
@@ -148,14 +126,7 @@ class DagensByggeriAccurateSource(BaseEventSource):
                 continue
             year = int(match.group("year")) if match.group("year") else published.year
             try:
-                candidate = datetime(
-                    year,
-                    month,
-                    int(match.group("day")),
-                    12,
-                    0,
-                    tzinfo=timezone.utc,
-                )
+                candidate = day_only(datetime(year, month, int(match.group("day"))))
             except ValueError:
                 continue
 
@@ -219,6 +190,8 @@ class DagensByggeriAccurateSource(BaseEventSource):
 
                 lower = text.casefold()
                 city = "Copenhagen" if ("københavn" in lower or "copenhagen" in lower) else "Denmark"
+                if "webinar" in title.casefold():
+                    city = "Online"
 
                 found.append(
                     EventCandidate(
@@ -379,8 +352,7 @@ class RoyalDanishAcademyCalendarSource(BaseEventSource):
                     minute=int(single_time.group("m")),
                 )
             else:
-                # Noon is only an internal fallback when the site has no time.
-                start = start.replace(hour=12, minute=0)
+                start = day_only(start)
 
         return start, end
 
@@ -434,6 +406,7 @@ class RoyalDanishAcademyCalendarSource(BaseEventSource):
                     title = self._extract_title(card, anchor)
                     category = self._category(text)
                     description = f"{category}: {title}" if category else title
+                    online = category == "Webinar"
 
                     image_url = None
                     image = card.find("img") if isinstance(card, Tag) else None
@@ -449,9 +422,9 @@ class RoyalDanishAcademyCalendarSource(BaseEventSource):
                             description=description,
                             start_datetime=start,
                             end_datetime=end,
-                            city="Copenhagen",
-                            venue_name="The Royal Danish Academy",
-                            address="Philip de Langes Allé 10, 1435 Copenhagen K",
+                            city="Online" if online else "Copenhagen",
+                            venue_name="The Royal Danish Academy" + (" / online" if online else ""),
+                            address=None if online else "Philip de Langes Allé 10, 1435 Copenhagen K",
                             registration_url=detail_url,
                             source_url=detail_url,
                             source_name=self.name,

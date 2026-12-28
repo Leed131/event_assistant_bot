@@ -102,7 +102,7 @@ def _jsonld_events(html: str, page_url: str) -> list[dict]:
             direct_url = urljoin(page_url, str(direct_url))
             price = offer.get("price")
             attendance = str(node.get("eventAttendanceMode") or "").casefold()
-            event_format = "online" if "online" in attendance else "in_person"
+            event_format = "online" if "online" in attendance else "hybrid" if "mixed" in attendance else "in_person"
 
             events.append(
                 {

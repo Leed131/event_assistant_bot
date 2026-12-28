@@ -1,6 +1,7 @@
 import pytest
 from bs4 import BeautifulSoup
 
+from app.local_time import hour_is_known
 from app.source_overrides import RoyalDanishAcademyCalendarSource
 
 
@@ -43,7 +44,8 @@ def test_academy_date_range_is_not_misread_as_clock_time():
 
     assert start is not None
     assert end is not None
-    assert (start.year, start.month, start.day, start.hour, start.minute) == (2026, 6, 26, 12, 0)
+    assert (start.year, start.month, start.day) == (2026, 6, 26)
+    assert not hour_is_known(start)
     assert (end.year, end.month, end.day, end.hour, end.minute) == (2027, 2, 12, 0, 0)
 
 

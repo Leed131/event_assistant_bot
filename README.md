@@ -39,6 +39,7 @@ Registration itself always happens on the organizer's website — the bot never 
 - *I registered* flow, ticket/QR upload (stored as Telegram `file_id`) and notes
 - Add-to-calendar page (Google Calendar link + Apple Calendar `.ics`)
 - Scheduled reminders (configurable, default 7 days before)
+- One time everywhere: the card, the reminder and both calendars say what the organiser's page says, in Copenhagen time. When a page names no hour, none is shown
 
 ## Design
 
@@ -75,6 +76,7 @@ flowchart LR
 | `app/brave_discovery.py` | Weekly search, compact page fetching, JSON-LD extraction, optional OpenAI fallback |
 | `app/services.py` | Matching, scheduled scraping, weekly discovery, notifications and reminders |
 | `app/calendar_web.py` | FastAPI service for add-to-calendar pages and `.ics` files |
+| `app/local_time.py` | The one place where a time from a page gets its zone, and where Copenhagen time is read again |
 | `app/main.py` | Application startup and job scheduler |
 
 ## Cost-aware AI design

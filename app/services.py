@@ -21,6 +21,7 @@ from app.db import (
 )
 from app.event_display import event_card
 from app.eventbrite_search import search_eventbrite_events
+from app.local_time import hour_is_known, local
 from app.source_overrides import parser_for_source
 from app.thoravej_search import search_thoravej29_events
 
@@ -28,6 +29,24 @@ logger = logging.getLogger(__name__)
 # Keep the legacy key so the existing weekly clock survives this migration from
 # OpenAI web_search to Brave Search.
 AI_DISCOVERY_STATE_KEY = "openai_web_discovery"
+# A place has a Danish name and an English one. Danish sites write the first, new users start with the second.
+ONE_NAME = (
+    ("københavn", "copenhagen"),
+    ("kobenhavn", "copenhagen"),
+    ("kbh", "copenhagen"),
+    ("århus", "aarhus"),
+    ("ålborg", "aalborg"),
+    ("helsingør", "elsinore"),
+    ("malmø", "malmö"),
+    ("danmark", "denmark"),
+)
+
+
+def _city(written: str | None) -> str:
+    name = (written or "").casefold().strip()
+    for other, one in ONE_NAME:
+        name = name.replace(other, one)
+    return name
 
 
 def matches(user: User, event: Event) -> bool:
@@ -35,15 +54,13 @@ def matches(user: User, event: Event) -> bool:
 
     Interests are preferences, not a hard filter. Online events are allowed for
     every user regardless of city. In-person events stay scoped to the user's city.
+    Only the place says that an event is online: a description may speak of tickets.
     """
-    event_city = (event.city or "").casefold().strip()
-    venue = (event.venue_name or "").casefold()
-    description = (event.description or "").casefold()
-    if event_city == "online" or "online" in venue or "online" in description:
+    event_city, user_city = _city(event.city), _city(user.city)
+    if event_city == "online" or "online" in (event.venue_name or "").casefold():
         return True
 
-    if user.city and event.city:
-        user_city = user.city.casefold().strip()
+    if user_city and event_city:
         if user_city not in event_city and event_city not in user_city:
             if event_city != "denmark":
                 return False
@@ -374,6 +391,13 @@ async def refresh_ai_discovery(bot=None, *, force: bool = False) -> int:
     return created
 
 
+def _reminder_due(start: datetime, days: int) -> datetime:
+    """At the hour of the event, some days before. An event without an hour is announced at noon, not at midnight."""
+    if not hour_is_known(start):
+        start = local(start).replace(hour=12, minute=0)
+    return start - timedelta(days=days)
+
+
 async def send_due_reminders(bot) -> int:
     sent = 0
     now = datetime.now(timezone.utc)
@@ -389,8 +413,7 @@ async def send_due_reminders(bot) -> int:
             event = item.event
             if not user or event.start_datetime <= now:
                 continue
-            due = event.start_datetime - timedelta(days=user.reminder_days)
-            if due <= now:
+            if _reminder_due(event.start_datetime, user.reminder_days) <= now:
                 await bot.send_message(
                     user.telegram_user_id,
                     event_card(event, note=item.note, kicker="Reminder"),
