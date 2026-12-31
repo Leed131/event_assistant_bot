@@ -54,8 +54,20 @@ def wait_for_polling_lock(logger):
         time.sleep(LOCK_RETRY_SECONDS)
 
 
+def set_up_logging(level: str) -> None:
+    """Write what the bot does, but never its key.
+
+    Telegram takes the key as a part of the address, and httpx writes the
+    address of every request. The bot asks every ten seconds, so the key stood
+    in the log thousands of times a day.
+    """
+    logging.basicConfig(level=getattr(logging, level.upper(), logging.INFO))
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def main() -> None:
-    logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO))
+    set_up_logging(settings.log_level)
     logger = logging.getLogger(__name__)
 
     if not settings.telegram_bot_token:
