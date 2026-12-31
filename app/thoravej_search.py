@@ -1,15 +1,12 @@
 import logging
 from datetime import datetime
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
-
-from dateutil import parser as date_parser
 
 from app.brave_discovery import discover_event_payload
+from app.local_time import COPENHAGEN_TZ, read_end, read_start
 from app.sources import EventCandidate
 
 logger = logging.getLogger(__name__)
-COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
 THORAVEJ_EVENTS_URL = "https://www.thoravej29.dk/da/events"
 
 
@@ -40,18 +37,14 @@ def _events_from_payload(
             registration_url = source_url
 
         try:
-            start = date_parser.isoparse(str(item.get("start_datetime") or ""))
+            start = read_start(item.get("start_datetime"), hour_confirmed=item.get("time_confirmed") is not False)
         except (TypeError, ValueError):
             continue
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=COPENHAGEN_TZ)
 
         end = None
         if item.get("end_datetime"):
             try:
-                end = date_parser.isoparse(str(item["end_datetime"]))
-                if end.tzinfo is None:
-                    end = end.replace(tzinfo=COPENHAGEN_TZ)
+                end = read_end(item["end_datetime"])
             except (TypeError, ValueError):
                 end = None
 

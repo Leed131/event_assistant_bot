@@ -7,6 +7,7 @@ from fastapi.responses import HTMLResponse, Response
 
 from app.db import Event, SessionLocal
 from app.event_display import format_event_when
+from app.local_time import hour_is_known, local
 
 app = FastAPI(title="Event Assistant Calendar")
 
@@ -23,6 +24,16 @@ def _ics_datetime(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _calendar_span(event: Event) -> tuple[str, str]:
+    """Start and end the way calendars read them: two moments in UTC, or whole days when the hour is not known."""
+    start, end = event.start_datetime, event.end_datetime
+    if hour_is_known(start):
+        return _ics_datetime(start), _ics_datetime(end if end and end > start else start + timedelta(hours=2))
+    first = local(start).date()
+    last = max(first, local(end).date()) if end else first
+    return f"{first:%Y%m%d}", f"{last + timedelta(days=1):%Y%m%d}"
+
+
 def _event_ics(event: Event) -> bytes:
     location = ", ".join(part for part in [event.venue_name, event.address, event.city] if part)
     description_parts = []
@@ -32,7 +43,8 @@ def _event_ics(event: Event) -> bytes:
         description_parts.append(f"Registration: {event.registration_url}")
     description = "\n\n".join(description_parts)
 
-    end = event.end_datetime or (event.start_datetime + timedelta(hours=2))
+    start, end = _calendar_span(event)
+    kind = "" if start.endswith("Z") else ";VALUE=DATE"
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -42,8 +54,8 @@ def _event_ics(event: Event) -> bytes:
         "BEGIN:VEVENT",
         f"UID:event-{event.id}@event-assistant-bot",
         f"DTSTAMP:{_ics_datetime(datetime.now(timezone.utc))}",
-        f"DTSTART:{_ics_datetime(event.start_datetime)}",
-        f"DTEND:{_ics_datetime(end)}",
+        f"DTSTART{kind}:{start}",
+        f"DTEND{kind}:{end}",
         f"SUMMARY:{_ics_escape(event.title)}",
         f"LOCATION:{_ics_escape(location)}",
         f"DESCRIPTION:{_ics_escape(description)}",
@@ -57,7 +69,6 @@ def _event_ics(event: Event) -> bytes:
 
 
 def _google_calendar_url(event: Event) -> str:
-    end = event.end_datetime or (event.start_datetime + timedelta(hours=2))
     location = ", ".join(part for part in [event.venue_name, event.address, event.city] if part)
     details = event.description or ""
     if event.registration_url:
@@ -65,7 +76,8 @@ def _google_calendar_url(event: Event) -> str:
     params = {
         "action": "TEMPLATE",
         "text": event.title,
-        "dates": f"{_ics_datetime(event.start_datetime).removesuffix('Z')}/{_ics_datetime(end).removesuffix('Z')}",
+        # The Z stays: without it Google takes UTC for the clock of the user.
+        "dates": "/".join(_calendar_span(event)),
         "details": details,
         "location": location,
     }

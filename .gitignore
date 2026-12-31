@@ -1,0 +1,8 @@
+# keys and the local database address
+.env
+
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/

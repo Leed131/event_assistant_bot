@@ -2,15 +2,14 @@ import asyncio
 import re
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
-from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 
+from app.local_time import COPENHAGEN_TZ, day_only
 from app.sources import USER_AGENT, BaseEventSource, EventCandidate, GenericJsonLdSource
 
-COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
 ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 TIME_RANGE_RE = re.compile(
     r"\b(?P<start_h>\d{1,2})[:.](?P<start_m>\d{2})\s*[-–]\s*"
@@ -41,10 +40,13 @@ class BloxhubSource(BaseEventSource):
         lower = text.casefold()
         if "malmö" in lower or "malmo" in lower or "sweden" in lower:
             return "Malmö"
-        if "online" in lower or "webinar" in lower:
+        if "webinar" in lower:
             return "Online"
-        if "københavn" in lower or "copenhagen" in lower or "bryghuspladsen" in lower:
+        # "Sign up online" stands on pages of evenings in the house, so an address goes first.
+        if "bryghuspladsen" in lower:
             return "Copenhagen"
+        if "online" in lower:
+            return "Online"
         # Most events on the official upcoming page are at BLOXHUB Copenhagen.
         return "Copenhagen"
 
@@ -84,7 +86,7 @@ class BloxhubSource(BaseEventSource):
                 end = None
             return start, end
 
-        return base.replace(hour=12, minute=0), None
+        return day_only(base), None
 
     async def _parse_detail(
         self,
@@ -99,9 +101,6 @@ class BloxhubSource(BaseEventSource):
                 event.source_name = self.name
                 event.external_id = detail_url
                 event.source_url = detail_url
-                event.city = self._city_from_text(
-                    f"{event.city} {event.venue_name or ''} {event.address or ''} {event.description or ''}"
-                )
                 if not event.venue_name and event.city == "Copenhagen":
                     event.venue_name = "BLOXHUB"
                 return event

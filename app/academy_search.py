@@ -2,10 +2,9 @@ import logging
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-from dateutil import parser as date_parser
-
 from app.brave_discovery import discover_event_payload
 from app.config import settings
+from app.local_time import read_end, read_start
 from app.sources import EventCandidate
 
 logger = logging.getLogger(__name__)
@@ -45,7 +44,7 @@ Return ONLY valid JSON in this exact shape:
   "events": [
     {{
       "title": "string",
-      "start_datetime": "ISO-8601 datetime with timezone",
+      "start_datetime": "ISO-8601 datetime with Europe/Copenhagen offset",
       "end_datetime": null,
       "venue_name": "string or null",
       "address": "string or null",
@@ -84,11 +83,9 @@ Return ONLY valid JSON in this exact shape:
         if urlparse(source_url).scheme not in {"http", "https"}:
             continue
         try:
-            start = date_parser.isoparse(str(item.get("start_datetime") or ""))
+            start = read_start(item.get("start_datetime"), hour_confirmed=item.get("time_confirmed") is not False)
         except (TypeError, ValueError):
             continue
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
         if start <= now:
             continue
 
@@ -100,9 +97,7 @@ Return ONLY valid JSON in this exact shape:
         end = None
         if item.get("end_datetime"):
             try:
-                end = date_parser.isoparse(str(item["end_datetime"]))
-                if end.tzinfo is None:
-                    end = end.replace(tzinfo=timezone.utc)
+                end = read_end(item["end_datetime"])
             except (TypeError, ValueError):
                 end = None
 

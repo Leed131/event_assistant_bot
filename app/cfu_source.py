@@ -1,14 +1,13 @@
 import re
 from datetime import datetime
 from urllib.parse import urljoin
-from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup, Tag
 
+from app.local_time import COPENHAGEN_TZ, day_only, hour_is_known
 from app.sources import USER_AGENT, BaseEventSource, EventCandidate
 
-COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
 LISTING_URL = "https://cfu.kp.dk/find-kurser/"
 
 MONTHS_DA = {
@@ -95,9 +94,9 @@ def parse_cfu_datetimes(text: str) -> tuple[datetime | None, datetime | None]:
                 minute=int(time_match.group("end_m")),
             )
     else:
-        start = start.replace(hour=12, minute=0)
+        start = day_only(start)
         if end is not None:
-            end = end.replace(hour=12, minute=0)
+            end = day_only(end)
 
     return start, end
 
@@ -152,7 +151,9 @@ class CFUSource(BaseEventSource):
             if anchor is None:
                 anchor = card.find("a", href=True)
             detail_url = urljoin(str(response.url), anchor["href"]) if anchor else self.listing_url
-            dedup = f"{title.casefold()}|{start.isoformat()}"
+            # Courses without an hour are stored under noon. The name stays, so that they do not all arrive again as new.
+            named = start if hour_is_known(start) else start.replace(hour=12, minute=0)
+            dedup = f"{title.casefold()}|{named.isoformat()}"
             if dedup in seen:
                 continue
             seen.add(dedup)
